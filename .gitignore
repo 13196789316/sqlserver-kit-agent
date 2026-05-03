@@ -1,0 +1,42 @@
+# macOS
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Xcode
+*.xcuserstate
+*.xcworkspacedata
+*.xccheckout
+xcuserdata/
+*.moved-aside
+DerivedData/
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.packages/
+.swiftpm/
+.build/
+Dependencies/
+
+# XcodeGen
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+
+# Node.js (for mssql scripts)
+node_modules/
+package-lock.json
+npm-debug.log*
+
+# IDE
+.idea/
+.vscode/
+*.sublime-*
+
+# Misc
+*.log
+*.tmp
+*.bak

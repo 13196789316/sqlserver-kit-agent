@@ -39,9 +39,21 @@ actor LLMService {
 
         case .anthropic:
             url = URL(string: "\(provider.baseUrl)/messages")!
+
+            // 分离 system 消息和普通消息
+            let systemContent = messages.first { $0.role == "system" }?.content ?? ""
+            let nonSystemMessages = messages.filter { $0.role != "system" }
+
+            // 确保最后一条消息是 user
+            var anthropicMessages = nonSystemMessages.map { AnthropicMessage(role: $0.role == "user" ? "user" : "assistant", content: $0.content) }
+            if let lastMsg = anthropicMessages.last, lastMsg.role == "assistant" {
+                anthropicMessages.append(AnthropicMessage(role: "user", content: "继续"))
+            }
+
             let requestBody = AnthropicRequest(
                 model: provider.model,
-                messages: messages.map { AnthropicMessage(role: $0.role == "user" ? "user" : "assistant", content: $0.content) },
+                system: systemContent,
+                messages: anthropicMessages,
                 max_tokens: 1024
             )
             body = try JSONEncoder().encode(requestBody)
@@ -151,6 +163,7 @@ struct OpenAIChoice: Codable {
 
 struct AnthropicRequest: Codable {
     let model: String
+    let system: String
     let messages: [AnthropicMessage]
     let max_tokens: Int
 }

@@ -9,6 +9,14 @@ struct ContentView: View {
         } detail: {
             DetailView()
         }
+        .overlay(alignment: .top) {
+            if appState.showConnectionMessage, let message = appState.connectionMessage {
+                ConnectionNotificationBanner(message: message, type: appState.connectionMessageType)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(100)
+            }
+        }
+        .animation(.easeInOut(duration: 0.3), value: appState.showConnectionMessage)
         .sheet(isPresented: $appState.showingNewConnection) {
             ConnectionEditorView(connection: nil)
         }
@@ -23,6 +31,43 @@ struct ContentView: View {
         .sheet(isPresented: $appState.showingDDLEditor) {
             DDLEditorView()
         }
+    }
+}
+
+struct ConnectionNotificationBanner: View {
+    let message: String
+    let type: AppState.ConnectionMessageType
+
+    var backgroundColor: Color {
+        switch type {
+        case .success: return .green
+        case .error: return .red
+        case .info: return .blue
+        }
+    }
+
+    var iconName: String {
+        switch type {
+        case .success: return "checkmark.circle.fill"
+        case .error: return "xmark.circle.fill"
+        case .info: return "info.circle.fill"
+        }
+    }
+
+    var body: some View {
+        HStack {
+            Image(systemName: iconName)
+            Text(message)
+                .font(.subheadline)
+                .fontWeight(.medium)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(backgroundColor)
+        .cornerRadius(8)
+        .shadow(radius: 4)
+        .padding(.top, 8)
     }
 }
 
@@ -46,6 +91,14 @@ struct SidebarView: View {
                 } label: {
                     Label("新建连接", systemImage: "plus.circle")
                 }
+
+                if appState.selectedConnection != nil {
+                    Button(role: .destructive) {
+                        appState.disconnect()
+                    } label: {
+                        Label("断开连接", systemImage: "xmark.circle")
+                    }
+                }
             }
 
             if appState.selectedConnection != nil {
@@ -56,6 +109,10 @@ struct SidebarView: View {
                             ProgressView()
                             Spacer()
                         }
+                    } else if appState.databases.isEmpty && appState.selectedDatabase == nil {
+                        Text("无可用数据库")
+                            .foregroundColor(.secondary)
+                            .font(.caption)
                     } else {
                         ForEach(appState.databases, id: \.self) { database in
                             DatabaseRowView(databaseName: database)
@@ -71,7 +128,7 @@ struct SidebarView: View {
                 }
             }
 
-            if let connection = appState.selectedConnection {
+            if appState.selectedConnection != nil {
                 Section("查询历史") {
                     ForEach(appState.queryHistory.prefix(10), id: \.id) { history in
                         QueryHistoryRowView(history: history)
@@ -186,111 +243,177 @@ struct QueryHistoryRowView: View {
 
 struct DetailView: View {
     @EnvironmentObject var appState: AppState
-    @State private var selectedTab = 0
 
     var body: some View {
-        if appState.selectedConnection == nil {
-            VStack(spacing: 16) {
-                Image(systemName: "server.rack")
-                    .font(.system(size: 64))
-                    .foregroundColor(.secondary)
-                Text("选择一个连接开始")
-                    .font(.title2)
-                    .foregroundColor(.secondary)
-            }
-        } else {
-            VStack(spacing: 0) {
-                // Tab bar
-                HStack(spacing: 0) {
-                    Button {
-                        selectedTab = 0
-                    } label: {
-                        Label("查询", systemImage: "terminal")
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(selectedTab == 0 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        selectedTab = 1
-                    } label: {
-                        Label("AI 助手", systemImage: "brain")
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(selectedTab == 1 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        selectedTab = 2
-                    } label: {
-                        Label("性能", systemImage: "chart.line.uptrend.xyaxis")
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(selectedTab == 2 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    Divider()
-                        .frame(height: 20)
-                        .padding(.horizontal, 4)
-
-                    // Data tabs
-                    ForEach(appState.dataTabs) { tab in
-                        Button {
-                            appState.selectedDataTabId = tab.id
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: tab.object.type.icon)
-                                Text(tab.title)
-                                    .lineLimit(1)
-                                if tab.isLoading {
-                                    ProgressView()
-                                        .scaleEffect(0.5)
-                                }
-                                Button {
-                                    appState.closeDataTab(tab.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(appState.selectedDataTabId == tab.id ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-                            .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Spacer()
+        VStack(spacing: 0) {
+            if appState.connectionGroups.isEmpty {
+                // No connections
+                VStack(spacing: 16) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 64))
+                        .foregroundColor(.secondary)
+                    Text("选择一个连接开始")
+                        .font(.title2)
+                        .foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 8)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // Connection Group Tabs
+                connectionGroupTabBar
 
                 Divider()
 
-                // Content
-                if appState.selectedDataTabId != nil, let tab = appState.dataTabs.first(where: { $0.id == appState.selectedDataTabId }) {
-                    DataTabView(tab: tab)
-                } else if selectedTab == 0 {
-                    VSplitView {
-                        QueryEditorView()
-                            .frame(minHeight: 200)
+                // Inner tabs (Query, AI, Performance) and Data tabs for selected connection group
+                if let selectedGroup = appState.activeConnectionGroup {
+                    VStack(spacing: 0) {
+                        innerTabBar(for: selectedGroup)
 
-                        ResultView()
+                        Divider()
+
+                        // Content based on selected inner tab
+                        innerContent(for: selectedGroup)
                     }
-                } else if selectedTab == 1 {
-                    ChatView()
-                } else {
-                    PerformanceView()
                 }
             }
+        }
+    }
+
+    // MARK: - Connection Group Tab Bar
+
+    var connectionGroupTabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(appState.connectionGroups) { group in
+                    Button {
+                        appState.selectedConnectionGroupId = group.id
+                        appState.selectedConnection = group.connection
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "server.rack")
+                                .font(.caption)
+                            Text(group.title)
+                                .lineLimit(1)
+                            Button {
+                                appState.closeConnectionGroup(group.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(appState.selectedConnectionGroupId == group.id ? Color.accentColor.opacity(0.2) : Color.clear)
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // MARK: - Inner Tab Bar (Query, AI, Performance, Data)
+
+    func innerTabBar(for group: ConnectionGroup) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 0) {
+                // Fixed tabs
+                Button {
+                    appState.selectTab(0)
+                } label: {
+                    Label("查询", systemImage: "terminal")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(appState.selectedTab == 0 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    appState.selectTab(1)
+                } label: {
+                    Label("AI 助手", systemImage: "brain")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(appState.selectedTab == 1 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    appState.selectTab(2)
+                } label: {
+                    Label("性能", systemImage: "chart.line.uptrend.xyaxis")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(appState.selectedTab == 2 ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                Divider()
+                    .frame(height: 20)
+                    .padding(.horizontal, 4)
+
+                // Data tabs for this connection group
+                ForEach(group.dataTabs) { tab in
+                    Button {
+                        appState.selectedDataTabId = tab.id
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tab.object.type.icon)
+                            Text(tab.title)
+                                .lineLimit(1)
+                            if tab.isLoading {
+                                ProgressView()
+                                    .scaleEffect(0.5)
+                            }
+                            Button {
+                                appState.closeDataTab(tab.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(appState.selectedDataTabId == tab.id ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // MARK: - Inner Content
+
+    @ViewBuilder
+    func innerContent(for group: ConnectionGroup) -> some View {
+        if appState.selectedDataTabId != nil, let tab = group.dataTabs.first(where: { $0.id == appState.selectedDataTabId }) {
+            DataTabView(tab: tab)
+        } else if appState.selectedTab == 0 {
+            VSplitView {
+                QueryEditorView()
+                    .frame(minHeight: 200)
+
+                ResultView()
+            }
+        } else if appState.selectedTab == 1 {
+            ChatView()
+        } else {
+            PerformanceView()
         }
     }
 }

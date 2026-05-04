@@ -21,9 +21,22 @@ class AppState: ObservableObject {
     @Published var databaseObjects: DatabaseObjects?
     @Published var expandedGroups: [String: Bool] = [:]
 
-    // Data Tabs
-    @Published var dataTabs: [DataTab] = []
-    @Published var selectedDataTabId: UUID?
+    // Connection Groups (each connection has its own group of tabs)
+    @Published var connectionGroups: [ConnectionGroup] = []
+    @Published var selectedConnectionGroupId: UUID?
+
+    // Current active connection group (computed)
+    var activeConnectionGroup: ConnectionGroup? {
+        get {
+            guard let id = selectedConnectionGroupId else { return nil }
+            return connectionGroups.first { $0.id == id }
+        }
+        set {
+            if let newValue = newValue, let index = connectionGroups.firstIndex(where: { $0.id == newValue.id }) {
+                connectionGroups[index] = newValue
+            }
+        }
+    }
 
     // DDL Editor
     @Published var showingDDLEditor = false
@@ -31,10 +44,6 @@ class AppState: ObservableObject {
     @Published var currentDDL: String = ""
 
     // Query
-    @Published var currentSQL: String = ""
-    @Published var queryResult: QueryResult?
-    @Published var queryError: String?
-    @Published var isExecutingQuery = false
     @Published var queryHistory: [(id: String, connectionId: String?, sql: String, executedAt: Date)] = []
 
     // LLM Provider
@@ -43,6 +52,17 @@ class AppState: ObservableObject {
 
     // Settings
     @Published var showingSettings = false
+
+    // Connection notifications
+    @Published var connectionMessage: String?
+    @Published var connectionMessageType: ConnectionMessageType = .info
+    @Published var showConnectionMessage = false
+
+    enum ConnectionMessageType {
+        case success
+        case error
+        case info
+    }
 
     private let storage = StorageService.shared
 
@@ -111,8 +131,21 @@ class AppState: ObservableObject {
             do {
                 try await storage.deleteConnection(connection.id)
                 loadConnections()
+
+                // 移除该连接的分组
+                connectionGroups.removeAll { $0.connection.id == connection.id }
+
                 if selectedConnection?.id == connection.id {
-                    selectedConnection = nil
+                    if let lastGroup = connectionGroups.last {
+                        selectedConnectionGroupId = lastGroup.id
+                        selectedConnection = lastGroup.connection
+                    } else {
+                        selectedConnectionGroupId = nil
+                        selectedConnection = nil
+                        selectedDatabase = nil
+                        databases = []
+                        databaseObjects = nil
+                    }
                 }
             } catch {
                 print("Failed to delete connection: \(error)")
@@ -121,8 +154,64 @@ class AppState: ObservableObject {
     }
 
     func connect(_ connection: Connection) {
+        // 检查是否已存在该连接的分组
+        if let existingGroup = connectionGroups.first(where: { $0.connection.id == connection.id }) {
+            selectedConnectionGroupId = existingGroup.id
+            selectedConnection = connection
+            loadDatabases(for: connection)
+            return
+        }
+
+        // 创建新的连接分组
+        let newGroup = ConnectionGroup(
+            id: UUID(),
+            connection: connection,
+            selectedTab: 0,
+            dataTabs: [],
+            selectedDataTabId: nil,
+            currentSQL: "",
+            queryResult: nil,
+            queryError: nil
+        )
+
+        connectionGroups.append(newGroup)
+        selectedConnectionGroupId = newGroup.id
         selectedConnection = connection
         loadDatabases(for: connection)
+    }
+
+    func disconnect() {
+        guard let groupId = selectedConnectionGroupId else { return }
+
+        // 清除该分组的数据
+        if let index = connectionGroups.firstIndex(where: { $0.id == groupId }) {
+            connectionGroups[index].selectedDataTabId = nil
+            connectionGroups[index].dataTabs = []
+            connectionGroups[index].queryResult = nil
+            connectionGroups[index].queryError = nil
+            connectionGroups[index].currentSQL = ""
+        }
+
+        selectedConnectionGroupId = nil
+        selectedConnection = nil
+        selectedDatabase = nil
+        databases = []
+        databaseObjects = nil
+
+        showConnectionNotification("已断开连接", type: .info)
+    }
+
+    func closeConnectionGroup(_ groupId: UUID) {
+        connectionGroups.removeAll { $0.id == groupId }
+
+        if selectedConnectionGroupId == groupId {
+            selectedConnectionGroupId = connectionGroups.last?.id
+            if let newGroupId = selectedConnectionGroupId {
+                selectedConnection = connectionGroups.first { $0.id == newGroupId }?.connection
+            } else {
+                selectedConnection = nil
+            }
+        }
     }
 
     func loadDatabases(for connection: Connection) {
@@ -131,10 +220,30 @@ class AppState: ObservableObject {
             do {
                 databases = try await DatabaseService.shared.listDatabases(connection)
                 isLoadingDatabases = false
+                await MainActor.run {
+                    showConnectionNotification("连接成功，已加载 \(self.databases.count) 个数据库", type: .success)
+                }
             } catch {
                 databases = []
                 isLoadingDatabases = false
+                await MainActor.run {
+                    showConnectionNotification("加载数据库失败: \(error.localizedDescription)", type: .error)
+                }
                 print("Failed to load databases: \(error)")
+            }
+        }
+    }
+
+    func showConnectionNotification(_ message: String, type: ConnectionMessageType) {
+        connectionMessage = message
+        connectionMessageType = type
+        showConnectionMessage = true
+
+        // 3秒后自动隐藏
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run {
+                self.showConnectionMessage = false
             }
         }
     }
@@ -167,12 +276,67 @@ class AppState: ObservableObject {
         expandedGroups[group] = !(expandedGroups[group] ?? false)
     }
 
-    // MARK: - Data Tabs
+    // MARK: - DDL Editor
+
+    func showDDLEditor(_ object: DatabaseObject) {
+        currentDDLEditorObject = object
+        currentDDL = ""
+        showingDDLEditor = true
+
+        guard let connection = selectedConnection else { return }
+
+        Task {
+            do {
+                let ddl = try await DatabaseService.shared.getDDL(connection, objectType: object.type.rawValue, objectName: object.name, schemaName: object.schema ?? "dbo")
+                await MainActor.run {
+                    self.currentDDL = ddl
+                }
+            } catch {
+                await MainActor.run {
+                    self.currentDDL = "-- 错误: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - Data Tabs (Connection Group based)
+
+    var dataTabs: [DataTab] {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return []
+            }
+            return group.dataTabs
+        }
+    }
+
+    var selectedDataTabId: UUID? {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return nil
+            }
+            return group.selectedDataTabId
+        }
+        set {
+            guard let groupId = selectedConnectionGroupId,
+                  let index = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+                return
+            }
+            connectionGroups[index].selectedDataTabId = newValue
+        }
+    }
 
     func openObjectInTab(_ object: DatabaseObject) {
+        guard let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+            return
+        }
+
         // 检查是否已存在
-        if let existingTab = dataTabs.first(where: { $0.object.id == object.id }) {
-            selectedDataTabId = existingTab.id
+        if let existingTab = connectionGroups[groupIndex].dataTabs.first(where: { $0.object.id == object.id }) {
+            connectionGroups[groupIndex].selectedDataTabId = existingTab.id
             return
         }
 
@@ -187,14 +351,18 @@ class AppState: ObservableObject {
             sortAscending: true
         )
 
-        dataTabs.append(newTab)
-        selectedDataTabId = newTab.id
+        connectionGroups[groupIndex].dataTabs.append(newTab)
+        connectionGroups[groupIndex].selectedDataTabId = newTab.id
 
         loadDataForTab(newTab)
     }
 
     func loadDataForTab(_ tab: DataTab) {
-        guard let connection = selectedConnection else { return }
+        guard let connection = selectedConnection,
+              let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+            return
+        }
 
         Task {
             do {
@@ -204,7 +372,6 @@ class AppState: ObservableObject {
 
                 // 添加筛选
                 if !tab.filterFields.isEmpty {
-                    // 简单筛选，取第一个字段
                     let firstField = tab.filterFields.components(separatedBy: ",").first ?? ""
                     if !firstField.isEmpty {
                         sql += " WHERE [\(firstField)] LIKE '%'"
@@ -219,16 +386,16 @@ class AppState: ObservableObject {
                 let result = try await DatabaseService.shared.executeQuery(connection, sql: sql)
 
                 await MainActor.run {
-                    if let index = dataTabs.firstIndex(where: { $0.id == tab.id }) {
-                        dataTabs[index].result = result
-                        dataTabs[index].isLoading = false
+                    if let index = self.connectionGroups[groupIndex].dataTabs.firstIndex(where: { $0.id == tab.id }) {
+                        self.connectionGroups[groupIndex].dataTabs[index].result = result
+                        self.connectionGroups[groupIndex].dataTabs[index].isLoading = false
                     }
                 }
             } catch {
                 await MainActor.run {
-                    if let index = dataTabs.firstIndex(where: { $0.id == tab.id }) {
-                        dataTabs[index].error = error.localizedDescription
-                        dataTabs[index].isLoading = false
+                    if let index = self.connectionGroups[groupIndex].dataTabs.firstIndex(where: { $0.id == tab.id }) {
+                        self.connectionGroups[groupIndex].dataTabs[index].error = error.localizedDescription
+                        self.connectionGroups[groupIndex].dataTabs[index].isLoading = false
                     }
                 }
             }
@@ -236,67 +403,128 @@ class AppState: ObservableObject {
     }
 
     func closeDataTab(_ tabId: UUID) {
-        dataTabs.removeAll { $0.id == tabId }
-        if selectedDataTabId == tabId {
-            selectedDataTabId = dataTabs.last?.id
+        guard let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+            return
+        }
+
+        connectionGroups[groupIndex].dataTabs.removeAll { $0.id == tabId }
+        if connectionGroups[groupIndex].selectedDataTabId == tabId {
+            connectionGroups[groupIndex].selectedDataTabId = connectionGroups[groupIndex].dataTabs.last?.id
         }
     }
 
     func updateDataTabFilter(_ tabId: UUID, filterFields: String) {
-        if let index = dataTabs.firstIndex(where: { $0.id == tabId }) {
-            dataTabs[index].filterFields = filterFields
-            loadDataForTab(dataTabs[index])
+        guard let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }),
+              let tabIndex = connectionGroups[groupIndex].dataTabs.firstIndex(where: { $0.id == tabId }) else {
+            return
         }
+
+        connectionGroups[groupIndex].dataTabs[tabIndex].filterFields = filterFields
+        loadDataForTab(connectionGroups[groupIndex].dataTabs[tabIndex])
     }
 
     func updateDataTabSort(_ tabId: UUID, sortField: String, ascending: Bool) {
-        if let index = dataTabs.firstIndex(where: { $0.id == tabId }) {
-            dataTabs[index].sortField = sortField
-            dataTabs[index].sortAscending = ascending
-            loadDataForTab(dataTabs[index])
+        guard let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }),
+              let tabIndex = connectionGroups[groupIndex].dataTabs.firstIndex(where: { $0.id == tabId }) else {
+            return
         }
+
+        connectionGroups[groupIndex].dataTabs[tabIndex].sortField = sortField
+        connectionGroups[groupIndex].dataTabs[tabIndex].sortAscending = ascending
+        loadDataForTab(connectionGroups[groupIndex].dataTabs[tabIndex])
     }
 
-    // MARK: - DDL Editor
+    // MARK: - Query (Connection Group based)
 
-    func showDDLEditor(_ object: DatabaseObject) {
-        currentDDLEditorObject = object
-        currentDDL = ""
-        showingDDLEditor = true
-
-        guard let connection = selectedConnection else { return }
-
-        Task {
-            do {
-                let ddl = try await DatabaseService.shared.getDDL(connection, objectType: object.type.rawValue, objectName: object.name, schemaName: object.schema ?? "dbo")
-                await MainActor.run {
-                    currentDDL = ddl
-                }
-            } catch {
-                await MainActor.run {
-                    currentDDL = "-- 错误: \(error.localizedDescription)"
-                }
+    var currentSQL: String {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return ""
             }
+            return group.currentSQL
+        }
+        set {
+            guard let groupId = selectedConnectionGroupId,
+                  let index = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+                return
+            }
+            connectionGroups[index].currentSQL = newValue
         }
     }
 
-    // MARK: - Query
+    var queryResult: QueryResult? {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return nil
+            }
+            return group.queryResult
+        }
+    }
+
+    var queryError: String? {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return nil
+            }
+            return group.queryError
+        }
+    }
+
+    var isExecutingQuery: Bool = false
 
     func executeQuery() {
-        guard let connection = selectedConnection, !currentSQL.isEmpty else { return }
+        guard let connection = selectedConnection,
+              !currentSQL.isEmpty,
+              let groupId = selectedConnectionGroupId,
+              let groupIndex = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+            return
+        }
 
         isExecutingQuery = true
-        queryError = nil
-        queryResult = nil
+        connectionGroups[groupIndex].queryError = nil
+        connectionGroups[groupIndex].queryResult = nil
 
         Task {
             do {
-                queryResult = try await DatabaseService.shared.executeQuery(connection, sql: currentSQL)
-                loadQueryHistory()
+                let result = try await DatabaseService.shared.executeQuery(connection, sql: currentSQL)
+                await MainActor.run {
+                    self.connectionGroups[groupIndex].queryResult = result
+                    self.connectionGroups[groupIndex].queryError = nil
+                    self.loadQueryHistory()
+                }
             } catch {
-                queryError = error.localizedDescription
+                await MainActor.run {
+                    self.connectionGroups[groupIndex].queryError = error.localizedDescription
+                    self.connectionGroups[groupIndex].queryResult = nil
+                }
             }
             isExecutingQuery = false
+        }
+    }
+
+    // MARK: - Tab selection for connection group
+
+    func selectTab(_ tabIndex: Int) {
+        guard let groupId = selectedConnectionGroupId,
+              let index = connectionGroups.firstIndex(where: { $0.id == groupId }) else {
+            return
+        }
+        connectionGroups[index].selectedTab = tabIndex
+    }
+
+    var selectedTab: Int {
+        get {
+            guard let groupId = selectedConnectionGroupId,
+                  let group = connectionGroups.first(where: { $0.id == groupId }) else {
+                return 0
+            }
+            return group.selectedTab
         }
     }
 }
@@ -315,5 +543,25 @@ struct DataTab: Identifiable {
 
     var title: String {
         object.name
+    }
+}
+
+// MARK: - Connection Group Model
+
+struct ConnectionGroup: Identifiable {
+    let id: UUID
+    var connection: Connection
+    var selectedTab: Int = 0  // 0=Query, 1=AI, 2=Performance
+    var dataTabs: [DataTab] = []
+    var selectedDataTabId: UUID?
+    var currentSQL: String = ""
+    var queryResult: QueryResult?
+    var queryError: String?
+
+    var title: String {
+        if let db = connection.database {
+            return "\(connection.name)/\(db)"
+        }
+        return connection.name
     }
 }
